@@ -1122,6 +1122,241 @@ def _require_docker() -> bool:
         return False
     return True
 
+# ---------------------------------------------------------------------------
+# Deploy to codabench 
+# ---------------------------------------------------------------------------
+
+CODABENCH_TARGETS = {
+    "dev":  "https://dev.codabench.org",
+    "prod": "https://www.codabench.org",
+}
+
+
+def _codabench_base_url(target: str) -> str:
+    """prod honors CODABENCH_BASE_URL (default www.codabench.org); dev is fixed."""
+    if target == "prod":
+        return os.environ.get("CODABENCH_BASE_URL",
+                              CODABENCH_TARGETS["prod"]).rstrip("/")
+    return CODABENCH_TARGETS["dev"]
+
+
+def _resolve_codabench_creds(args: argparse.Namespace):
+    """Credentials for the chosen --target. dev and prod are separate Codabench
+    deployments with separate accounts:
+
+      --target dev   →  CODABENCH_DEV_USERNAME / _PASSWORD / _TOKEN
+      --target prod  →  CODABENCH_USERNAME / _PASSWORD / _TOKEN  (the plain vars)
+
+    CLI flags (--username/--password/--token) always win. Returns
+    (username, password, token).
+    """
+    prefix = "CODABENCH_DEV_" if args.target == "dev" else "CODABENCH_"
+
+    username = args.username or os.environ.get(prefix + "USERNAME")
+    password = args.password or os.environ.get(prefix + "PASSWORD")
+    token    = args.token    or os.environ.get(prefix + "TOKEN")
+    return username, password, token
+
+
+def _creds_hint(target: str) -> str:
+    prefix = "CODABENCH_DEV_" if target == "dev" else "CODABENCH_"
+    return (f"Set {prefix}USERNAME/{prefix}PASSWORD (or {prefix}TOKEN) "
+            "in the environment or .env, or pass --username/--password.")
+
+def _cmd_deploy(args: argparse.Namespace) -> int:
+    from pathlib import Path
+    from ..upload.service import upload_zip
+
+    # 1. --target map.
+    base_url = _codabench_base_url(args.target)
+
+    # 2. Resolve the zip. Accept a .zip directly, or a bundle dir (zip contents-only).
+    src = Path(args.bundle).expanduser().resolve()
+    if src.is_dir():
+        import zipfile, tempfile
+        if not (src / "competition.yaml").exists():
+            print(f"error: no competition.yaml in {src}", file=sys.stderr)
+            return 1
+        zip_path = Path(tempfile.mkdtemp()) / f"{src.name}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in src.rglob("*"):
+                if p.is_file():
+                    zf.write(p, p.relative_to(src))   # contents at zip root
+    elif src.suffix.lower() == ".zip":
+        zip_path = src
+    else:
+        print("error: bundle must be a .zip or a bundle directory", file=sys.stderr)
+        return 1
+
+    # 3. Guard production.
+    if args.target == "prod" and not args.yes:
+        ans = input(f"Deploy to PRODUCTION ({base_url})? [y/N] ").strip().lower()
+        if ans != "y":
+            print("aborted.")
+            return 1
+
+    username, password, token = _resolve_codabench_creds(args)
+    if not (username and password) and not token:
+        print(f"error: no credentials for target '{args.target}'. "
+              f"{_creds_hint(args.target)}", file=sys.stderr)
+        return 1
+
+    print(f"[*] Deploying {zip_path.name} -> {base_url} (user: {username or 'token auth'})")
+    result = upload_zip(
+        zip_path,
+        username=username,
+        password=password,
+        token=token,
+        base_url=base_url,
+    )
+    if "error" in result:
+        print(f"error: {result['error']}", file=sys.stderr)
+        return 1
+    print(f"[+] Competition created: {result['competition_url']}")
+    return 0
+
+# ---------------------------------------------------------------------------
+# submit 
+# ---------------------------------------------------------------------------
+
+def _resolve_phase(base_url: str, competition_id: int, auth: dict,
+                   phase_index: int | None = None) -> int:
+    """Fetch a competition and return the phase ID to submit to."""
+    from ..upload import codabench_api as api
+    _, data = api._json_request(
+        "GET", f"{base_url}/api/competitions/{competition_id}/", headers=auth)
+    phases = sorted(data.get("phases", []), key=lambda p: p.get("index", 0))
+    if not phases:
+        raise SystemExit(f"competition {competition_id} has no phases.")
+
+    def _show() -> str:
+        return "\n".join(
+            f"  index={p.get('index')}  id={p.get('id')}  "
+            f"status={p.get('status')!r}  name={p.get('name')!r}" for p in phases)
+
+    if phase_index is not None:
+        for p in phases:
+            if p.get("index") == phase_index:
+                return p["id"]
+        raise SystemExit(f"no phase with index {phase_index}. Available:\n{_show()}")
+    if len(phases) == 1:
+        return phases[0]["id"]
+    open_phases = [p for p in phases
+                   if str(p.get("status", "")).lower() in ("current", "active", "open")]
+    if len(open_phases) == 1:
+        return open_phases[0]["id"]
+    raise SystemExit(f"competition {competition_id} has multiple phases; pick one "
+                     f"with --phase-index:\n{_show()}")
+
+
+def _cmd_submit(args: argparse.Namespace) -> int:
+    import time
+    from pathlib import Path
+    from ..upload import codabench_api as api
+
+    base_url = _codabench_base_url(args.target)
+
+    # --- per-target credentials: dev → CODABENCH_DEV_*, prod → CODABENCH_* ---
+    username, password, token = _resolve_codabench_creds(args)
+    if not token and not (username and password):
+        print(f"error: no credentials for target '{args.target}'. "
+              f"{_creds_hint(args.target)}", file=sys.stderr)
+        return 1
+
+    zip_path = Path(args.zip).expanduser().resolve()
+    if not zip_path.is_file():
+        print(f"error: submission zip not found: {zip_path}", file=sys.stderr)
+        return 1
+
+    # --- 1. token ---------------------------------------------------------
+    if username and password:
+        token = api.obtain_token(base_url, username, password)
+    auth = {"Authorization": f"Token {token}"}
+
+    # --- 2. resolve the phase from the competition, then check eligibility ---
+    phase_id = _resolve_phase(base_url, args.id, auth, args.phase_index)
+    print(f"[*] competition {args.id} -> phase {phase_id}")
+
+    _, can = api._json_request(
+        "GET", f"{base_url}/api/can_make_submission/{phase_id}/", headers=auth)
+    if isinstance(can, dict) and not can.get("can", True):
+        print(f"error: phase {phase_id} won't accept a submission: "
+              f"{can.get('reason', 'unknown')}", file=sys.stderr)
+        return 1
+
+    # --- 3. create the submission dataset (get a signed PUT url) ----------
+    _, dataset = api._json_request(
+        "POST", f"{base_url}/api/datasets/", headers=auth,
+        data={
+            "type": "submission",
+            "request_sassy_file_name": zip_path.name,
+            "file_size": zip_path.stat().st_size,
+        },
+    )
+    sassy_url = str(dataset["sassy_url"]).replace("docker.for.mac.localhost", "localhost")
+
+    # --- 4. upload the zip bytes -----------------------------------------
+    print(f"[*] uploading {zip_path.name} to phase {phase_id} on {base_url}")
+    api.put_zip_to_signed_url(sassy_url, zip_path)
+
+    # --- 5. attach the dataset to the phase ------------------------------
+    _, sub = api._json_request(
+        "POST", f"{base_url}/api/submissions/", headers=auth,
+        data={"phase": phase_id, "tasks": args.tasks, "data": dataset["key"]},
+    )
+    sub_id = sub.get("id")
+    print(f"[+] submission created: id={sub_id} status={sub.get('status')}")
+
+    # --- 6. optional: poll until scored ----------------------------------
+    if args.wait and sub_id is not None:
+        terminal = {"Finished", "Failed", "Cancelled"}
+        deadline = time.time() + args.timeout
+        last = None
+        while time.time() < deadline:
+            _, s = api._json_request(
+                "GET", f"{base_url}/api/submissions/{sub_id}/", headers=auth)
+            status = s.get("status")
+            if status != last:
+                print(f"    status: {status}")
+                last = status
+            if status in terminal:
+                if status != "Finished":
+                    print(f"[!] submission ended: {status}", file=sys.stderr)
+                    return 1
+                _print_scores(base_url, sub_id, s, auth)
+                return 0
+            time.sleep(args.interval)
+        print(f"error: timed out after {args.timeout}s", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+def _print_scores(base_url: str, sub_id, submission: dict, auth: dict) -> None:
+    """Print a finished submission's leaderboard scores with human-readable names."""
+    from ..upload import codabench_api as api
+
+    # get_details carries the leaderboard column titles (column_key -> title).
+    titles = {}
+    try:
+        _, details = api._json_request(
+            "GET", f"{base_url}/api/submissions/{sub_id}/get_details/", headers=auth)
+        for lb in (details.get("leaderboards") or []):
+            for col in lb.get("columns", []):
+                titles[col.get("key")] = col.get("title", col.get("key"))
+    except SystemExit:
+        details = {}
+
+    print("\n================ SCORES ================")
+    print(f"submission {sub_id}  status=Finished")
+    scores = submission.get("scores") or []
+    if not scores:
+        print("  (no scores returned — check the submission page)")
+    for sc in scores:
+        name = titles.get(sc.get("column_key"), sc.get("column_key"))
+        print(f"  {name}: {sc.get('score')}")
+    print("========================================")
+
 
 # ---------------------------------------------------------------------------
 # parser
@@ -1285,7 +1520,40 @@ def _build_parser() -> argparse.ArgumentParser:
                                       "install (Docker, Node/npx, git)")
     p.add_argument("--json", action="store_true", dest="as_json")
     p.set_defaults(func=_cmd_doctor)
+    
+    # ---- Deploy ---------------------------------------------------------
+    p = sub.add_parser("deploy",
+                       help="upload a built bundle to Codabench (dev=test, prod=launch)")
+    p.add_argument("bundle", help="bundle .zip or bundle directory")
+    p.add_argument("--target", choices=["dev", "prod"], default="dev",
+                   help="dev=dev.codabench.org (test), prod=www.codabench.org (launch)")
+    p.add_argument("--username", default=None, help="or set CODABENCH_USERNAME")
+    p.add_argument("--password", default=None, help="or set CODABENCH_PASSWORD")
+    p.add_argument("--token", default=None, help="or set CODABENCH_TOKEN")
+    p.add_argument("--yes", "-y", action="store_true",
+                   help="skip the production confirmation prompt")
+    p.set_defaults(func=_cmd_deploy)
 
+    # ---- Submit ---------------------------------------------------------
+    p = sub.add_parser("submit",
+                       help="submit a .zip to a Codabench competition")
+    p.add_argument("zip", help="path to the submission .zip")
+    p.add_argument("--id", type=int, required=True,
+                   help="competition ID; the phase is resolved automatically")
+    p.add_argument("--phase-index", type=int, default=None,
+                   help="disambiguate when the competition has multiple phases")
+    p.add_argument("--target", choices=["dev", "prod"], default="dev",
+                   help="dev=dev.codabench.org, prod=www.codabench.org")
+    p.add_argument("--tasks", type=int, nargs="*", default=[],
+                   help="task IDs to target (default: all tasks on the phase)")
+    p.add_argument("--username", default=None, help="or set CODABENCH_USERNAME")
+    p.add_argument("--password", default=None, help="or set CODABENCH_PASSWORD")
+    p.add_argument("--token", default=None, help="or set CODABENCH_TOKEN")
+    p.add_argument("--wait", action="store_true", help="poll until the submission is scored")
+    p.add_argument("--interval", type=int, default=15, help="seconds between polls when --wait")
+    p.add_argument("--timeout", type=int, default=1800, help="max seconds to wait when --wait")
+    p.set_defaults(func=_cmd_submit)
+    
     return parser
 
 
